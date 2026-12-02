@@ -7,6 +7,7 @@ from pydantic_config import BaseConfig
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.harness import Harness
+from verifiers.v1.harnesses.compaction_trigger import EarlyCompaction
 from verifiers.v1.harnesses.utils.launch import (
     CHAT_PROGRAM_SOURCE,
     launch_chat_program,
@@ -37,6 +38,8 @@ class CompactionConfig(BaseConfig):
     summarize_at_tokens: PositiveInt | None = None
     """Compact at this token count. When unset, compact when 16k tokens remain below the
     model context window when the provider advertises it."""
+    early: EarlyCompaction = EarlyCompaction()
+    """Compact a share of tasks earlier than `summarize_at_tokens`, at a per-task size."""
 
 
 class BashHarnessConfig(HarnessConfig):
@@ -91,7 +94,13 @@ class BashHarness(Harness[BashHarnessConfig]):
         if self.config.compaction is not None:
             await runtime.write(edges_file, b'{"edges": []}')
             args.extend(["--compaction", f"--semantic-edges-file={edges_file}"])
-            threshold = self.config.compaction.summarize_at_tokens
+            threshold = self.config.compaction.early.threshold(
+                trace.task.key or trace.task.hash
+            )
+            if threshold is not None:
+                trace.info["early_compaction_at_tokens"] = threshold
+            else:
+                threshold = self.config.compaction.summarize_at_tokens
             if threshold is not None:
                 args.append(f"--summarize-at-tokens={threshold}")
         if self.config.edit:

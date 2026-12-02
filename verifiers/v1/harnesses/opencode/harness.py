@@ -5,17 +5,22 @@ from typing import Literal
 
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.configs.harness import HarnessConfig
+from verifiers.v1.harnesses.compaction_trigger import EarlyCompaction
 from verifiers.v1.harnesses.node import NODE_BIN_DIR, ensure_node
 from verifiers.v1.harnesses.search_tools import check_offline_search_tools
 from verifiers.v1.harnesses.utils.install import ensure_installed
 
 PREFIX = "/var/tmp/vf-opencode"
 BINARY = f"{PREFIX}/node_modules/.bin/opencode"
+CONTEXT_WINDOW = 131072
+RESERVED_TOKENS = 32768
 
 
 class OpenCodeHarnessConfig(HarnessConfig):
     compaction: bool = False
     """Enable native context compaction, reserving 32K tokens for generation."""
+    early_compaction: EarlyCompaction = EarlyCompaction()
+    """Compact a share of tasks earlier, at a per-task context size."""
 
     version: Literal["1.18.31"] = "1.18.31"
 
@@ -42,6 +47,11 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
             raise ValueError("OpenCode per-tool restrictions are not configured")
         system_prompt, prompt = self.resolve_prompt(data)
         model = f"intercept/{ctx.model}"
+        reserved = RESERVED_TOKENS
+        early = self.config.early_compaction.threshold(trace.task.key or trace.task.hash)
+        if self.config.compaction and early is not None:
+            trace.info["early_compaction_at_tokens"] = early
+            reserved = CONTEXT_WINDOW - early
         config = {
             "$schema": "https://opencode.ai/config.json",
             "model": model,
@@ -53,7 +63,7 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
             "compaction": {
                 "auto": self.config.compaction,
                 "prune": False,
-                "reserved": 32768,
+                "reserved": reserved,
             },
             "agent": {"title": {"disable": True}, "summary": {"disable": True}},
             "provider": {
@@ -68,8 +78,8 @@ class OpenCodeHarness(ACPHarness[OpenCodeHarnessConfig]):
                         ctx.model: {
                             "name": ctx.model,
                             "limit": {
-                                "context": 131072,
-                                "input": 131072,
+                                "context": CONTEXT_WINDOW,
+                                "input": CONTEXT_WINDOW,
                                 "output": ctx.sampling.max_tokens or 4096,
                             },
                         }

@@ -8,6 +8,7 @@ from typing import Literal
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
+from verifiers.v1.harnesses.compaction_trigger import EarlyCompaction
 from verifiers.v1.harnesses.node import NODE_BIN_DIR, ensure_node
 from verifiers.v1.harnesses.search_tools import check_offline_search_tools
 from verifiers.v1.harnesses.utils.install import ensure_installed
@@ -28,6 +29,23 @@ ACP_VERSION = "0.0.33"
 MCP_ADAPTER = f"{PACKAGES_DIR}/node_modules/pi-mcp-adapter/index.ts"
 ACP_BIN = f"{PACKAGES_DIR}/node_modules/.bin/pi-acp"
 ACP_COMMAND = [f"{NODE_BIN_DIR}/node", ACP_BIN]
+CONTEXT_WINDOW = 131072
+RESERVE_TOKENS = 32768
+KEEP_RECENT_TOKENS = 16384
+
+# Pi also compacts when the context is over its threshold after the agent run ends. A
+# one-prompt session never sends another request, so that summary is wasted compute and
+# an untargeted training turn. Compaction during the run and overflow recovery still run.
+FINAL_COMPACTION_GUARD = """\
+let running = false;
+export default function (pi) {
+  pi.on("agent_start", async () => { running = true; });
+  pi.on("agent_end", async () => { running = false; });
+  pi.on("session_before_compact", async (event) => {
+    if (!running && !event.willRetry && event.reason !== "manual") return { cancel: true };
+  });
+}
+"""
 
 INSTALL = r"""
 set -e
@@ -48,6 +66,11 @@ fi
 class PiHarnessConfig(HarnessConfig):
     compaction: bool = False
     """Enable native context compaction, reserving 32K tokens for generation."""
+    early_compaction: EarlyCompaction = EarlyCompaction()
+    """Compact a share of tasks earlier, at a per-task context size. Pi compacts during a
+    run from 0.84.4; older releases compact only after the run ends."""
+    skip_final_compaction: bool = False
+    """Cancel compaction that starts after the agent run ends. Use it for one-prompt tasks."""
 
     version: PinnedVersion = "0.84.1"
     """Pi release to install, pinned for reproducibility."""
@@ -117,7 +140,7 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
         )
         model_config = {
             "id": model,
-            "contextWindow": 131072,
+            "contextWindow": CONTEXT_WINDOW,
             "maxTokens": ctx.sampling.max_tokens or 16384,
             "reasoning": reasoning,
             "input": ["text", "image"],
@@ -137,19 +160,32 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
                 }
             }
         }
+        reserve, keep_recent = RESERVE_TOKENS, KEEP_RECENT_TOKENS
+        early = self.config.early_compaction.threshold(trace.task.key or trace.task.hash)
+        if self.config.compaction and early is not None:
+            trace.info["early_compaction_at_tokens"] = early
+            reserve = CONTEXT_WINDOW - early
+            # Keep a quarter of the trigger so the compacted context has room to grow.
+            keep_recent = min(KEEP_RECENT_TOKENS, early // 4)
         await runtime.write(
             f"{agent_dir}/settings.json",
             json.dumps(
                 {
                     "compaction": {
                         "enabled": self.config.compaction,
-                        "reserveTokens": 32768,
-                        "keepRecentTokens": 16384,
+                        "reserveTokens": reserve,
+                        "keepRecentTokens": keep_recent,
                     },
                 }
             ).encode(),
         )
         await runtime.write(f"{agent_dir}/models.json", json.dumps(models).encode())
+
+        extension_args: list[str] = []
+        if self.config.compaction and self.config.skip_final_compaction:
+            guard_path = f"{agent_dir}/final-compaction-guard.js"
+            await runtime.write(guard_path, FINAL_COMPACTION_GUARD.encode())
+            extension_args = ["--extension", guard_path]
 
         mcp_args: list[str] = []
         if mcp_urls:
@@ -188,6 +224,7 @@ class PiHarness(ACPHarness[PiHarnessConfig]):
             provider,
             "--model",
             model,
+            *extension_args,
             *mcp_args,
             *skill_args,
         ]
