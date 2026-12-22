@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "browser-harness==0.1.8",
-#     "openai",
+#     "openai>=2.46.0,<3",
 #     "mcp==2.0.0",
 #     "httpx",
 #     "httpx2",
